@@ -2,6 +2,83 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../../../config/database.php';
 
+function getEnvVar(string $key, string $envPath): string
+{
+    if (!empty($_ENV[$key])) {
+        return (string)$_ENV[$key];
+    }
+
+    $val = getenv($key);
+    if ($val !== false && $val !== '') {
+        return $val;
+    }
+
+    if (is_file($envPath)) {
+        $lines = file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line === '' || strpos($line, '#') === 0 || strpos($line, '=') === false) {
+                continue;
+            }
+            [$name, $value] = explode('=', $line, 2);
+            if (trim($name) === $key) {
+                return trim($value, " \t\n\r\0\x0B\"'");
+            }
+        }
+    }
+
+    return '';
+}
+
+$resendKey = getEnvVar('RESEND_API_KEY', __DIR__ . '/../../../.env');
+if ($resendKey === '') {
+    $resendKey = getEnvVar('RESEND_API_KEY', __DIR__ . '/../../.env');
+}
+
+define('RESEND_API_KEY', $resendKey);
+// Troque para o domínio definitivo quando apontar o DNS do portal
+define('APP_URL', 'https://lightslategray-eel-259402.hostingersite.com');
+
+function enviarEmailResend(string $para, string $assunto, string $html): bool
+{
+    if (RESEND_API_KEY === '') {
+        error_log('Erro Resend: RESEND_API_KEY não configurada.');
+        return false;
+    }
+
+    $payload = json_encode([
+        'from'     => 'Portal TSP <nao-responda@notificacoes.tsp.adv.br>',
+        'reply_to' => 'tspadvogados@tsp.adv.br',
+        'to'       => [$para],
+        'subject'  => $assunto,
+        'html'     => $html,
+    ], JSON_UNESCAPED_UNICODE);
+
+    $ch = curl_init('https://api.resend.com/emails');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => $payload,
+        CURLOPT_HTTPHEADER     => [
+            'Authorization: Bearer ' . RESEND_API_KEY,
+            'Content-Type: application/json',
+        ],
+        CURLOPT_TIMEOUT        => 10,
+    ]);
+
+    $response = curl_exec($ch);
+    $curlErr  = curl_error($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($httpCode < 200 || $httpCode >= 300) {
+        error_log("Erro Resend (HTTP {$httpCode} | cURL: {$curlErr}): " . (string)$response);
+        return false;
+    }
+
+    return true;
+}
+
 $message = '';
 $error = '';
 
@@ -11,36 +88,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$email) {
         $error = 'Por favor, insira um e-mail válido.';
     } else {
-        // 1. Verifica se o utilizador existe e está ativo
-        $stmt = $pdo->prepare("SELECT id, name FROM users WHERE email = ? AND active = 1");
+        $stmt = $pdo->prepare("SELECT id, name FROM users WHERE email = ? AND active = 1 AND status = 'active'");
         $stmt->execute([$email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($user) {
-            // 2. Gera o token único e o seu hash SHA-256
             $rawToken = bin2hex(random_bytes(32));
             $tokenHash = hash('sha256', $rawToken);
-            $expiresAt = date('Y-m-d H:i:s', strtotime('+30 minutes'));
 
-            // 3. Invalida tokens anteriores não utilizados
             $stmt = $pdo->prepare("UPDATE password_resets SET used_at = NOW() WHERE user_id = ? AND used_at IS NULL");
             $stmt->execute([$user['id']]);
 
-            // 4. Regista o novo token de utilização única
-            $stmt = $pdo->prepare("INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)");
-            $stmt->execute([$user['id'], $tokenHash, $expiresAt]);
+            $stmt = $pdo->prepare("
+                INSERT INTO password_resets (user_id, token_hash, expires_at) 
+                VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 30 MINUTE))
+            ");
+            $stmt->execute([$user['id'], $tokenHash]);
 
-            // 5. Constrói o link de redefinição
-            $resetLink = "http://" . $_SERVER['HTTP_HOST'] . "/v4/redefinir-senha.php?token=" . $rawToken;
+            $resetLink = rtrim(APP_URL, '/') . "/v4/views/redefinir-senha.php?token=" . urlencode($rawToken);
+            $nome = htmlspecialchars((string)($user['name'] ?? 'Usuário'), ENT_QUOTES, 'UTF-8');
 
-            // Simulação de envio por e-mail (substituir pela função mail() ou PHPMailer do projeto)
-            // mail($email, "Recuperação de Senha", "Aceda ao link para redefinir a sua senha: " . $resetLink);
+            $html = "
+                <div style='font-family: sans-serif; color: #1e293b; max-width: 520px; line-height: 1.5;'>
+                    <h2 style='color: #183049; margin-bottom: 16px;'>Recuperação de Senha — Portal TSP</h2>
+                    <p>Olá, <strong>{$nome}</strong>.</p>
+                    <p>Recebemos uma solicitação para redefinir a senha de acesso à sua conta.</p>
+                    <p style='margin: 24px 0;'>
+                        <a href='{$resetLink}' style='background: #183049; color: #ffffff; padding: 12px 22px; text-decoration: none; border-radius: 6px; font-weight: 600; display: inline-block;'>
+                            Redefinir minha senha
+                        </a>
+                    </p>
+                    <p style='font-size: 13px; color: #64748b;'>Este link é válido por <strong>30 minutos</strong> e pode ser utilizado apenas uma vez. Se não efetuou este pedido, ignore este e-mail.</p>
+                </div>
+            ";
 
-            $message = 'Se o e-mail estiver registado no sistema, receberá as instruções de redefinição em instantes.';
-        } else {
-            // Resposta genérica para evitar enumeração de e-mails
-            $message = 'Se o e-mail estiver registado no sistema, receberá as instruções de redefinição em instantes.';
+            enviarEmailResend($email, 'Recuperação de Senha — Portal TSP', $html);
         }
+
+        $message = 'Se o e-mail estiver registrado no sistema, você receberá as instruções de redefinição em instantes.';
     }
 }
 ?>
